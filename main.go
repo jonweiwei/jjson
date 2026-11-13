@@ -11,6 +11,7 @@ func main() {
 		fmt.Fprintln(flag.CommandLine.Output(), "Usage: jon-json [-h]")
 		fmt.Fprintln(flag.CommandLine.Output(), "Pack JSON documents for direct field reads.")
 	}
+
 	flag.Parse()
 
 	if flag.NArg() > 0 {
