@@ -9,9 +9,9 @@ Applications often read or update only a couple fields in a large JSON document.
 **1. Read one field without scanning the document.**
 Regular JSON stores keys inline with their values, so a read might scan through unrelated bytes before reaching the actual target of the read.
 
-`jon-json` uses a key-to-offset dictionary to jump to the block that holds the field.
+`jon-json` uses a directory to jump to the block that holds the field.
 
 **2. Update one field without rewriting unrelated blocks.**
 If the updated value has a different length than the original, every byte after it in regular JSON has to be shifted.
 
-`jon-json` appends the replacement block and updates its dictionary entry, so the other blocks stay in place.
+`jon-json` appends the replacement block and updates its directory entry, so the other blocks stay in place.
