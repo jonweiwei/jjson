@@ -1,0 +1,37 @@
+{
+  "warehouse": {
+    "id": 1,
+    "name": "LIC Warehouse"
+  },
+  "currency": "USD",
+  "items": [
+    {
+      "id": 1,
+      "name": "Headphones",
+      "category": "Audio",
+      "quantity": 124,
+      "unitPriceCents": 14999
+    },
+    {
+      "id": 2,
+      "name": "Game Console",
+      "category": "Gaming",
+      "quantity": 36,
+      "unitPriceCents": 49900
+    },
+    {
+      "id": 3,
+      "name": "Tablet",
+      "category": "Tablets",
+      "quantity": 8,
+      "unitPriceCents": 12999
+    },
+    {
+      "id": 4,
+      "name": "Smart Watch",
+      "category": "Wearables",
+      "quantity": 0,
+      "unitPriceCents": 19999
+    }
+  ]
+}
