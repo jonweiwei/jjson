@@ -13,6 +13,7 @@ func main() {
 		fmt.Fprintln(out, "Usage: jon-json [-h]")
 		fmt.Fprintln(out, "       jon-json pack <input.json> <output.jjson>")
 		fmt.Fprintln(out, "       jon-json get <input.jjson> <key>")
+		fmt.Fprintln(out, "       jon-json set <file.jjson> <key> <json-value>")
 		fmt.Fprintln(out, "Pack JSON documents for direct field reads.")
 	}
 
@@ -24,22 +25,30 @@ func main() {
 	}
 
 	command := flag.Arg(0)
-	if command != "pack" && command != "get" {
+	argumentCount := 2
+	switch command {
+	case "pack", "get":
+	case "set":
+		argumentCount = 3
+	default:
 		fmt.Fprintf(os.Stderr, "Unexpected argument: %s\n", command)
 		flag.Usage()
 		os.Exit(2)
 	}
-	if flag.NArg() != 3 {
-		fmt.Fprintf(os.Stderr, "%s requires exactly two arguments\n", command)
+	if flag.NArg() != argumentCount+1 {
+		fmt.Fprintf(os.Stderr, "%s requires exactly %d arguments\n", command, argumentCount)
 		flag.Usage()
 		os.Exit(2)
 	}
 
 	var err error
-	if command == "pack" {
+	switch command {
+	case "pack":
 		err = packFile(flag.Arg(1), flag.Arg(2))
-	} else {
+	case "get":
 		err = printField(flag.Arg(1), flag.Arg(2))
+	case "set":
+		err = setField(flag.Arg(1), flag.Arg(2), []byte(flag.Arg(3)))
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -92,4 +101,13 @@ func printField(path, key string) error {
 
 	_, err = fmt.Fprintln(os.Stdout, string(value))
 	return err
+}
+
+func setField(path, key string, value []byte) error {
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return setValue(file, key, value)
 }

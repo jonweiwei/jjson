@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 )
 
 const directoryOffsetSize = 8
@@ -29,6 +30,13 @@ func packJJSON(input []byte, out io.Writer) error {
 	}
 
 	var directoryOffset int64
+	for _, value := range directory {
+		directoryOffset += value.length
+	}
+	return writeDirectory(out, directory, directoryOffset)
+}
+
+func writeDirectory(out io.Writer, directory map[string]block, directoryOffset int64) error {
 	for key, value := range directory {
 		entry := directoryEntry{KeyLength: int64(len(key)), Offset: value.offset, Length: value.length}
 
@@ -38,8 +46,6 @@ func packJJSON(input []byte, out io.Writer) error {
 		if _, err := io.WriteString(out, key); err != nil {
 			return err
 		}
-
-		directoryOffset += value.length
 	}
 
 	return binary.Write(out, binary.LittleEndian, directoryOffset)
@@ -123,4 +129,44 @@ func getValue(source io.ReaderAt, directory map[string]block, key string) ([]byt
 		return nil, err
 	}
 	return value, nil
+}
+
+func setValue(file *os.File, key string, value []byte) error {
+	if !json.Valid(value) {
+		return fmt.Errorf("invalid JSON value for key %q", key)
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+
+	originalSize := info.Size()
+	directory, err := readDirectory(file, originalSize)
+	if err != nil {
+		return err
+	}
+	if _, ok := directory[key]; !ok {
+		return fmt.Errorf("key %q not found", key)
+	}
+
+	valueLength := int64(len(value))
+	directory[key] = block{offset: originalSize, length: valueLength}
+	out := io.NewOffsetWriter(file, originalSize)
+	_, err = out.Write(value)
+	if err == nil {
+		err = writeDirectory(out, directory, originalSize+valueLength)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err == nil {
+		return nil
+	}
+
+	updateErr := fmt.Errorf("could not set key %q: %w", key, err)
+	if rollbackErr := file.Truncate(originalSize); rollbackErr != nil {
+		return errors.Join(updateErr, fmt.Errorf("could not restore original file size: %w", rollbackErr))
+	}
+	return updateErr
 }
