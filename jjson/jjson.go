@@ -1,4 +1,6 @@
-package main
+// Package jjson stores each field of a JSON object in a separate block.
+// The directory maps keys to byte ranges for direct reads and updates.
+package jjson
 
 import (
 	"encoding/binary"
@@ -9,7 +11,10 @@ import (
 	"os"
 )
 
+// directoryOffsetSize is the size of the footer that points to the directory.
 const directoryOffsetSize = 8
+
+// directoryEntrySize counts the 3 int64 fields before the key bytes.
 const directoryEntrySize = 3 * 8
 
 type block struct {
@@ -23,6 +28,7 @@ type directoryEntry struct {
 	Length    int64
 }
 
+// packJJSON writes the value blocks, directory, and footer starting at byte 0.
 func packJJSON(input []byte, out io.Writer) error {
 	directory, err := packValues(input, out)
 	if err != nil {
@@ -36,6 +42,8 @@ func packJJSON(input []byte, out io.Writer) error {
 	return writeDirectory(out, directory, directoryOffset)
 }
 
+// writeDirectory writes the directory and its footer.
+// The caller must position the output at directoryOffset before the call.
 func writeDirectory(out io.Writer, directory map[string]block, directoryOffset int64) error {
 	for key, value := range directory {
 		entry := directoryEntry{KeyLength: int64(len(key)), Offset: value.offset, Length: value.length}
@@ -51,6 +59,8 @@ func writeDirectory(out io.Writer, directory map[string]block, directoryOffset i
 	return binary.Write(out, binary.LittleEndian, directoryOffset)
 }
 
+// readDirectory reads the directory for the file version that ends at size.
+// Recovery can supply a size that ends at an earlier footer.
 func readDirectory(source io.ReaderAt, size int64) (map[string]block, error) {
 	if size < directoryOffsetSize {
 		return nil, errors.New("missing JJSON footer")
@@ -95,6 +105,8 @@ func readDirectory(source io.ReaderAt, size int64) (map[string]block, error) {
 	return directory, nil
 }
 
+// packValues writes the JSON bytes for each key in the outer object.
+// The returned map records each value's offset and length.
 func packValues(input []byte, out io.Writer) (map[string]block, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(input, &fields); err != nil {
@@ -125,29 +137,35 @@ func getValue(source io.ReaderAt, directory map[string]block, key string) ([]byt
 
 	value := make([]byte, entry.length)
 	n, err := source.ReadAt(value, entry.offset)
+	// ReadAt can return io.EOF after it fills the buffer.
 	if n < len(value) {
 		return nil, err
 	}
 	return value, nil
 }
 
+// setValue appends a replacement for an existing value.
+// The caller must have exclusive access to the file until the update finishes.
 func setValue(file *os.File, key string, value []byte) error {
 	if !json.Valid(value) {
 		return fmt.Errorf("invalid JSON value for key %q", key)
 	}
 
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-
-	originalSize := info.Size()
-	directory, err := readDirectory(file, originalSize)
+	directory, originalSize, pending, err := readFileDirectory(file)
 	if err != nil {
 		return err
 	}
 	if _, ok := directory[key]; !ok {
 		return fmt.Errorf("key %q not found", key)
+	}
+	if pending {
+		if err := restoreSet(file, originalSize); err != nil {
+			return fmt.Errorf("could not recover interrupted set: %w", err)
+		}
+	}
+	// Save the original size so recovery can find the previous footer.
+	if err := writeSetRecoveryFile(file.Name(), originalSize); err != nil {
+		return fmt.Errorf("could not save set recovery file: %w", err)
 	}
 
 	valueLength := int64(len(value))
@@ -161,12 +179,56 @@ func setValue(file *os.File, key string, value []byte) error {
 		err = file.Sync()
 	}
 	if err == nil {
+		// Readers can use the new footer after this call removes the recovery file.
+		if err := removeSetRecoveryFile(file.Name()); err != nil {
+			return fmt.Errorf("could not finish set: %w", err)
+		}
 		return nil
 	}
 
 	updateErr := fmt.Errorf("could not set key %q: %w", key, err)
-	if rollbackErr := file.Truncate(originalSize); rollbackErr != nil {
-		return errors.Join(updateErr, fmt.Errorf("could not restore original file size: %w", rollbackErr))
+	if rollbackErr := restoreSet(file, originalSize); rollbackErr != nil {
+		return errors.Join(updateErr, fmt.Errorf("could not roll back set: %w", rollbackErr))
 	}
 	return updateErr
+}
+
+// Vacuum replaces a JJSON file with a copy of its current values.
+// It frees the space that old values and directories use.
+func Vacuum(path string) error {
+	file, err := openLockedJJSON(path, os.O_RDWR, true)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	directory, size, pending, err := readFileDirectory(file)
+	if err != nil {
+		return err
+	}
+	if pending {
+		if err := restoreSet(file, size); err != nil {
+			return fmt.Errorf("could not recover interrupted set: %w", err)
+		}
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+
+	return replaceFile(file.Name(), file, func(output *os.File) error {
+		var offset int64
+		for key, value := range directory {
+			reader := io.NewSectionReader(file, value.offset, value.length)
+			if _, err := io.CopyN(output, reader, value.length); err != nil {
+				return fmt.Errorf("could not copy value for key %q: %w", key, err)
+			}
+			directory[key] = block{offset: offset, length: value.length}
+			offset += value.length
+		}
+		if err := writeDirectory(output, directory, offset); err != nil {
+			return err
+		}
+		return output.Chmod(info.Mode().Perm())
+	})
 }

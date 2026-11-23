@@ -1,4 +1,4 @@
-package main
+package jjson
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"testing"
 )
 
+// countingReader counts the bytes that ReadAt returns from the underlying reader.
 type countingReader struct {
 	io.ReaderAt
 	bytesRead int
@@ -22,6 +23,7 @@ func (r *countingReader) ReadAt(p []byte, offset int64) (int, error) {
 }
 
 func TestJJSONReadAfterReopen(t *testing.T) {
+	// Keep the requested value and key count fixed as the unrelated value grows.
 	for _, notesSize := range []int{10_000, 1_000_000} {
 		t.Run(fmt.Sprintf("%d-byte notes", notesSize), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "report.jjson")
@@ -113,5 +115,73 @@ func TestSetValueAppendsReplacement(t *testing.T) {
 	}
 	if string(value) != `"paused"` {
 		t.Fatalf("status = %q, want %q", value, `"paused"`)
+	}
+}
+
+func TestVacuumAfterInterruptedSet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inventory.jjson")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file); err != nil {
+		t.Fatal(err)
+	}
+	if err := setValue(file, "status", []byte(`"paused"`)); err != nil {
+		t.Fatal(err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	committedSize := info.Size()
+	// Simulate a set command that stops after it appends the value.
+	if err := writeSetRecoveryFile(path, committedSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte(`"uncommitted"`), committedSize); err != nil {
+		t.Fatal(err)
+	}
+	assertInventoryStatus(t, file, `"paused"`)
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Vacuum(path); err != nil {
+		t.Fatal(err)
+	}
+	compacted, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compacted.Close()
+	assertInventoryStatus(t, compacted, `"paused"`)
+	info, err = compacted.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() >= committedSize {
+		t.Fatalf("vacuum left %d bytes, want fewer than %d", info.Size(), committedSize)
+	}
+	if _, err := os.Stat(setRecoveryFilePath(path)); !os.IsNotExist(err) {
+		t.Fatalf("recovery file still present: %v", err)
+	}
+}
+
+func assertInventoryStatus(t *testing.T, file *os.File, want string) {
+	t.Helper()
+	directory, _, _, err := readFileDirectory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, expected := range map[string]string{"status": want, "items": `[1,2]`} {
+		value, err := getValue(file, directory, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(value) != expected {
+			t.Fatalf("%s = %q, want %q", key, value, expected)
+		}
 	}
 }
