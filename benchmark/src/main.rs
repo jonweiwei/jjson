@@ -1,19 +1,19 @@
+mod report;
+
+use jon_json_benchmark::{find_range, invalid_data, read_u64, FOOTER_SIZE};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, File};
 use std::hint::black_box;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-type LookupFn = fn(&Path) -> Result<Lookup>;
-
 const TRIALS: usize = 20;
 const TRIAL_TIME: Duration = Duration::from_millis(100);
-const FOOTER_SIZE: u64 = 8;
 
 #[derive(Deserialize)]
 struct Currency<'a> {
@@ -26,13 +26,44 @@ struct Lookup {
     bytes_read: u64,
 }
 
+struct LookupComparison {
+    json_bytes: u64,
+    jjson_bytes: u64,
+    json_ns: f64,
+    jjson_ns: f64,
+}
+
 fn main() -> Result<()> {
-    let sample = serde_json::from_str(include_str!("../inventory.json"))?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => with_temp_dir(|folder| run_benchmark(folder, &inventory_sample()?)),
+        [flag, folder, item_count] if flag == "--write-inventory" => {
+            let count = item_count
+                .to_str()
+                .ok_or_else(|| invalid_data("invalid item count"))?;
+            write_inventory(Path::new(folder), &inventory_sample()?, count.parse()?)?;
+            Ok(())
+        }
+        [flag, path, keys @ ..] if flag == "--report" && !keys.is_empty() => {
+            with_temp_dir(|folder| report::run(Path::new(path), &folder.join("report.jjson"), keys))
+        }
+        _ => Err(invalid_data(
+            "expected --report <path> <key>... or --write-inventory <folder> <item count>",
+        )
+        .into()),
+    }
+}
+
+fn inventory_sample() -> Result<Value> {
+    Ok(serde_json::from_str(include_str!("../inventory.json"))?)
+}
+
+fn with_temp_dir(run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let folder = std::env::temp_dir().join(format!("jjson-bench-{}-{now}", std::process::id()));
     fs::create_dir(&folder)?;
 
-    let result = run_benchmark(&folder, &sample);
+    let result = run(&folder);
     let cleanup = fs::remove_dir_all(&folder);
     result?;
     cleanup?;
@@ -45,43 +76,33 @@ fn run_benchmark(folder: &Path, sample: &Value) -> Result<()> {
         "json_read_bytes\tjjson_read_bytes\tjson_median_ns\tjjson_median_ns"
     ));
     for item_count in [100, 10_000, 100_000] {
-        let input = inventory_with_items(sample, item_count)?;
+        let json_size = write_inventory(folder, sample, item_count)?;
         let json_path = folder.join("inventory.json");
         let jjson_path = folder.join("inventory.jjson");
-        fs::write(&json_path, &input)?;
-        write_jjson(&jjson_path, &input)?;
 
-        let json = read_json_currency(&json_path)?;
-        let jjson = read_jjson_currency(&jjson_path)?;
-        if json.value != jjson.value {
-            return Err(invalid_data("JSON and JJSON returned different values").into());
-        }
-
-        let lookups: [(&Path, LookupFn); 2] = [
-            (&json_path, read_json_currency),
-            (&jjson_path, read_jjson_currency),
-        ];
-        let mut times = [Vec::with_capacity(TRIALS), Vec::with_capacity(TRIALS)];
-        for trial in 0..TRIALS {
-            // Give each format the first slot in half of the trials.
-            let order = if trial % 2 == 0 { [0, 1] } else { [1, 0] };
-            for index in order {
-                let (path, lookup) = lookups[index];
-                times[index].push(time_lookup(path, lookup)?);
-            }
-        }
+        let comparison = compare_lookups(
+            || read_json_currency(&json_path),
+            || read_jjson_field(&jjson_path, "currency"),
+        )?;
 
         println!(
             "{item_count}\t{}\t{}\t{}\t{}\t{:.0}\t{:.0}",
-            input.len(),
+            json_size,
             fs::metadata(&jjson_path)?.len(),
-            json.bytes_read,
-            jjson.bytes_read,
-            median(&mut times[0]),
-            median(&mut times[1])
+            comparison.json_bytes,
+            comparison.jjson_bytes,
+            comparison.json_ns,
+            comparison.jjson_ns
         );
     }
     Ok(())
+}
+
+fn write_inventory(folder: &Path, sample: &Value, count: usize) -> Result<usize> {
+    let input = inventory_with_items(sample, count)?;
+    fs::write(folder.join("inventory.json"), &input)?;
+    write_jjson(&folder.join("inventory.jjson"), &input)?;
+    Ok(input.len())
 }
 
 fn inventory_with_items(sample: &Value, count: usize) -> Result<Vec<u8>> {
@@ -130,7 +151,7 @@ fn read_json_currency(path: &Path) -> Result<Lookup> {
     })
 }
 
-fn read_jjson_currency(path: &Path) -> Result<Lookup> {
+fn read_jjson_field(path: &Path, key: &str) -> Result<Lookup> {
     let mut file = File::open(path)?;
     let footer_offset = file
         .metadata()?
@@ -146,7 +167,8 @@ fn read_jjson_currency(path: &Path) -> Result<Lookup> {
     file.seek(SeekFrom::Start(directory_offset))?;
     let mut directory = vec![0; usize::try_from(directory_size)?];
     file.read_exact(&mut directory)?;
-    let (offset, length) = currency_range(&directory, directory_offset)?;
+    let (offset, length) = find_range(&directory, directory_offset, key.as_bytes())?
+        .ok_or_else(|| format!("missing JJSON key {key:?}"))?;
     file.seek(SeekFrom::Start(offset))?;
     let mut value = vec![0; usize::try_from(length)?];
     file.read_exact(&mut value)?;
@@ -156,41 +178,38 @@ fn read_jjson_currency(path: &Path) -> Result<Lookup> {
     })
 }
 
-fn currency_range(mut directory: &[u8], directory_offset: u64) -> Result<(u64, u64)> {
-    let mut currency = None;
-    while !directory.is_empty() {
-        let key_length = usize::try_from(read_u64(&mut directory)?)?;
-        let offset = read_u64(&mut directory)?;
-        let length = read_u64(&mut directory)?;
-        let (key, next) = directory
-            .split_at_checked(key_length)
-            .ok_or_else(|| invalid_data("invalid JJSON key length"))?;
-        if offset > directory_offset || length == 0 || length > directory_offset - offset {
-            return Err(invalid_data("invalid JJSON value range").into());
-        }
-        if key == b"currency" {
-            currency = Some((offset, length));
-        }
-        directory = next;
+fn compare_lookups(
+    json: impl Fn() -> Result<Lookup>,
+    jjson: impl Fn() -> Result<Lookup>,
+) -> Result<LookupComparison> {
+    let json_result = json()?;
+    let jjson_result = jjson()?;
+    if json_result.value != jjson_result.value {
+        return Err(invalid_data("JSON and JJSON returned different values").into());
     }
-    currency.ok_or_else(|| invalid_data("missing currency key").into())
+
+    let lookups: [&dyn Fn() -> Result<Lookup>; 2] = [&json, &jjson];
+    let mut times = [Vec::with_capacity(TRIALS), Vec::with_capacity(TRIALS)];
+    for trial in 0..TRIALS {
+        // Give each format the first slot in half of the trials.
+        let order = if trial % 2 == 0 { [0, 1] } else { [1, 0] };
+        for index in order {
+            times[index].push(time_lookup(lookups[index])?);
+        }
+    }
+    Ok(LookupComparison {
+        json_bytes: json_result.bytes_read,
+        jjson_bytes: jjson_result.bytes_read,
+        json_ns: median(&mut times[0]),
+        jjson_ns: median(&mut times[1]),
+    })
 }
 
-fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
-    let mut bytes = [0; 8];
-    reader.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-fn invalid_data(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn time_lookup(path: &Path, lookup: LookupFn) -> Result<f64> {
+fn time_lookup(lookup: &dyn Fn() -> Result<Lookup>) -> Result<f64> {
     let start = Instant::now();
     let mut count = 0;
     loop {
-        black_box(lookup(path)?);
+        black_box(lookup()?);
         count += 1;
         let elapsed = start.elapsed();
         if elapsed >= TRIAL_TIME {
@@ -222,6 +241,13 @@ mod tests {
             "\x05\0\0\0\0\0\0\0",
             "currency",
         );
-        assert_eq!(currency_range(directory.as_bytes(), 7).unwrap(), (2, 5));
+        assert_eq!(
+            find_range(directory.as_bytes(), 7, b"currency").unwrap(),
+            Some((2, 5))
+        );
+        assert_eq!(
+            find_range(directory.as_bytes(), 7, b"missing").unwrap(),
+            None
+        );
     }
 }

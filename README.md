@@ -16,6 +16,9 @@ If the updated value has a different length than the original, every byte after 
 
 `jon-json` appends the replacement block and updates its directory entry, so the other blocks stay in place.
 
+## Implementation
+TODO
+
 ## Performance
 
 The Rust benchmark uses the sample JSON file at `benchmark/inventory.json` with varying lengths of the `items` array and measures the time it takes to read the `currency` field.
@@ -29,3 +32,6 @@ The Rust benchmark uses the sample JSON file at `benchmark/inventory.json` with 
 JJSON read the field faster at all three sizes. At 100,000 items, it was about 520 times faster than reading and parsing the whole JSON file. Each packed file was 67 bytes larger than the JSON equivalent.
 
 The times are medians from 20 trials per case on an Apple M4 with Rust 1.92.0. Both formats were measured with a warm file cache. See the [benchmark instructions](benchmark/README.md) to run it yourself.
+
+## Future Optimizations
+- Block compression
