@@ -2,7 +2,6 @@ package format
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +22,47 @@ func (r *countingReader) ReadAt(p []byte, offset int64) (int, error) {
 	return n, err
 }
 
+func TestPackEmptyObjectWritesOnlyFooter(t *testing.T) {
+	folder := t.TempDir()
+	input := filepath.Join(folder, "empty.json")
+	path := filepath.Join(folder, "empty.jjson")
+	if err := os.WriteFile(input, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pack(input, path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != directoryOffsetSize {
+		t.Fatalf("packed size = %d, want %d", info.Size(), directoryOffsetSize)
+	}
+}
+
+func TestSetAddsField(t *testing.T) {
+	folder := t.TempDir()
+	input := filepath.Join(folder, "empty.json")
+	path := filepath.Join(folder, "empty.jjson")
+	if err := os.WriteFile(input, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pack(input, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "reviewed", []byte(`true`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Vacuum(path); err != nil {
+		t.Fatal(err)
+	}
+	value, err := Get(path, "reviewed")
+	if err != nil || string(value) != `true` {
+		t.Fatalf("get reviewed = %q, %v, want true", value, err)
+	}
+}
+
 func TestJJSONReadAfterReopen(t *testing.T) {
 	// Keep the requested value and key count fixed as the unrelated value grows.
 	for _, notesSize := range []int{10_000, 1_000_000} {
@@ -33,7 +73,7 @@ func TestJJSONReadAfterReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			input := []byte(`{"status":"ok","notes":"` + strings.Repeat("x", notesSize) + `"}`)
-			packErr := packJJSON(input, file, 0)
+			packErr := packJJSON(input, file)
 			closeErr := file.Close()
 			if packErr != nil {
 				t.Fatal(packErr)
@@ -52,7 +92,7 @@ func TestJJSONReadAfterReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			reader := &countingReader{ReaderAt: file}
-			directory, err := readDirectory(reader, info.Size(), 0)
+			directory, err := readDirectory(reader, info.Size())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,7 +120,7 @@ func TestSetValueAppendsReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file, 0); err != nil {
+	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file); err != nil {
 		t.Fatal(err)
 	}
 	original, err := os.ReadFile(file.Name())
@@ -88,7 +128,7 @@ func TestSetValueAppendsReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalSize := int64(len(original))
-	previous, err := readDirectory(file, originalSize, 0)
+	previous, err := readDirectory(file, originalSize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +143,7 @@ func TestSetValueAppendsReplacement(t *testing.T) {
 	if !bytes.HasPrefix(updated, original) {
 		t.Fatal("set changed bytes in the original file")
 	}
-	directory, err := readDirectory(file, int64(len(updated)), 0)
+	directory, err := readDirectory(file, int64(len(updated)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +166,7 @@ func TestVacuumAfterInterruptedSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file, 0); err != nil {
+	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file); err != nil {
 		t.Fatal(err)
 	}
 	if err := setValue(file, "status", []byte(`"paused"`)); err != nil {
@@ -167,72 +207,6 @@ func TestVacuumAfterInterruptedSet(t *testing.T) {
 	}
 	if _, err := os.Stat(setRecoveryFilePath(path)); !os.IsNotExist(err) {
 		t.Fatalf("recovery file still present: %v", err)
-	}
-}
-
-func TestGetIgnoresAppendBeforeCommit(t *testing.T) {
-	folder := t.TempDir()
-	input := filepath.Join(folder, "inventory.json")
-	path := filepath.Join(folder, "inventory.jjson")
-	if err := os.WriteFile(input, []byte(`{"status":"active","items":[1,2]}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := Pack(input, path); err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	directory, err := readDirectory(file, info.Size(), versionedDataStart)
-	if err != nil {
-		t.Fatal(err)
-	}
-	value := `"` + strings.Repeat("x", 1000) + `"`
-	directory["status"] = block{offset: info.Size(), length: int64(len(value))}
-	out := io.NewOffsetWriter(file, info.Size())
-	if _, err := io.WriteString(out, value); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeDirectory(out, directory, info.Size()+int64(len(value))); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	assertInventoryStatus(t, file, `"active"`)
-
-	// Simulate a write that reaches the second slot without its checksum.
-	appended, err := file.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var torn [16]byte
-	binary.LittleEndian.PutUint64(torn[:8], 2)
-	binary.LittleEndian.PutUint64(torn[8:], uint64(appended.Size()))
-	if _, err := file.WriteAt(torn[:], commitSlot(2)); err != nil {
-		t.Fatal(err)
-	}
-	assertInventoryStatus(t, file, `"active"`)
-
-	if err := Set(path, "status", []byte(`"paused"`)); err != nil {
-		t.Fatal(err)
-	}
-	assertInventoryStatus(t, file, `"paused"`)
-	updated, err := file.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.Size() >= appended.Size() {
-		t.Fatal("set left the abandoned tail in the file")
-	}
-	if _, err := os.Stat(setRecoveryFilePath(path)); !os.IsNotExist(err) {
-		t.Fatalf("unexpected recovery file: %v", err)
 	}
 }
 

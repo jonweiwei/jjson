@@ -18,8 +18,6 @@ BEGIN
         OR (SELECT jjson_get(payload, 'currency') FROM extension_test) IS DISTINCT FROM '"USD"'::jsonb
         OR (SELECT jsonb_array_length(jjson_get(payload, 'items')) FROM extension_test)
             IS DISTINCT FROM 100000
-        OR (SELECT jjson_get(payload || convert_to('incomplete append', 'UTF8'), 'currency')
-            FROM extension_test) IS DISTINCT FROM '"USD"'::jsonb
     THEN
         RAISE EXCEPTION 'large JJSON lookup failed';
     END IF;

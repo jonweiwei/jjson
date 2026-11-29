@@ -33,9 +33,7 @@ func Pack(inputPath, outputPath string) error {
 		}
 	}
 	return replaceFile(outputPath, existing, func(output *os.File) error {
-		if err := writeJJSONFile(output, true, func(out io.Writer, dataStart int64) error {
-			return packJJSON(input, out, dataStart)
-		}); err != nil {
+		if err := packJJSON(input, output); err != nil {
 			return fmt.Errorf("could not pack %q: %w", inputPath, err)
 		}
 		return nil
@@ -58,7 +56,7 @@ func Get(path, key string) ([]byte, error) {
 	return getValue(file, directory, key)
 }
 
-// Set updates an existing key in the outer object.
+// Set adds or updates a key in the outer object.
 // The input value must be valid JSON.
 func Set(path, key string, value []byte) error {
 	file, err := openLockedJJSON(path, os.O_RDWR, true)
@@ -190,9 +188,8 @@ func committedSize(file *os.File, physicalSize int64) (size int64, pending bool,
 }
 
 type fileState struct {
-	commitRecord
-	physicalSize int64
-	pending      bool
+	size    int64
+	pending bool
 }
 
 func readFileDirectory(file *os.File) (map[string]block, fileState, error) {
@@ -200,23 +197,12 @@ func readFileDirectory(file *os.File) (map[string]block, fileState, error) {
 	if err != nil {
 		return nil, fileState{}, err
 	}
-	state := fileState{physicalSize: info.Size()}
-	versioned, err := isVersioned(file, state.physicalSize)
+	size, pending, err := committedSize(file, info.Size())
 	if err != nil {
-		return nil, state, err
+		return nil, fileState{}, err
 	}
-	var dataStart int64
-	if versioned {
-		dataStart = versionedDataStart
-		state.commitRecord, err = readCommit(file, state.physicalSize)
-	} else {
-		state.size, state.pending, err = committedSize(file, state.physicalSize)
-	}
-	if err != nil {
-		return nil, state, err
-	}
-	directory, err := readDirectory(file, state.size, dataStart)
-	return directory, state, err
+	directory, err := readDirectory(file, size)
+	return directory, fileState{size: size, pending: pending}, err
 }
 
 func removeSetRecoveryFile(path string) error {
@@ -244,15 +230,11 @@ func recoverPackDestination(file *os.File) error {
 	if err != nil {
 		return err
 	}
-	versioned, err := isVersioned(file, info.Size())
-	if err != nil || versioned {
-		return err
-	}
 	size, pending, err := committedSize(file, info.Size())
 	if err != nil || !pending {
 		return err
 	}
-	if _, err := readDirectory(file, size, 0); err != nil {
+	if _, err := readDirectory(file, size); err != nil {
 		return err
 	}
 	writable, err := os.OpenFile(file.Name(), os.O_RDWR, 0)

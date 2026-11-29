@@ -1,4 +1,4 @@
-// The jjson command packs JSON files and reads or updates individual fields.
+// The jjson command packs JSON files and reads or writes individual fields.
 package main
 
 import (
@@ -18,6 +18,7 @@ func main() {
 		fmt.Fprintln(out, "       jjson set <file.jjson> <key> <json-value>")
 		fmt.Fprintln(out, "       jjson vacuum <file.jjson>")
 		fmt.Fprintln(out, "Pack JSON documents for direct field reads.")
+		fmt.Fprintln(out, "Use set to add or replace a field.")
 	}
 
 	flag.Parse()
