@@ -75,10 +75,10 @@ syncing the file changes.
 
 ```sh
 work_dir=$(mktemp -d)
-(cd jjson_cli && go build -o "$work_dir/jon-json" .)
+(cd jjson_cli && go build -o "$work_dir/jjson" .)
 gzip -dc benchmark/reports/super-bowl-lviii.json.gz > "$work_dir/report.json"
 cargo run --release --locked --manifest-path benchmark/Cargo.toml -- \
-  --file-updates "$work_dir/jon-json" "$work_dir/report.json" score \
+  --file-updates "$work_dir/jjson" "$work_dir/report.json" score \
   '{"KC":26,"SF":22}' '{"KC":25,"SF":22}'
 rm -rf -- "$work_dir"
 ```

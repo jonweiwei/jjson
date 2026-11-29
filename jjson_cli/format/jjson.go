@@ -1,6 +1,6 @@
-// Package jjson stores each field of a JSON object in a separate block.
+// Package format stores each field of a JSON object in a separate block.
 // The directory maps keys to byte ranges for direct reads and updates.
-package jjson
+package format
 
 import (
 	"encoding/binary"

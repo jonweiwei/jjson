@@ -28,7 +28,7 @@ DESTDIR="$stage" bash "$extension_dir/install.sh" "$work_dir"
 extension_share="$stage$("$pg_config" --sharedir)"
 extension_library="$stage$("$pg_config" --pkglibdir)"
 target="$work_dir/target"
-cargo build --manifest-path "$manifest" --target-dir "$target" --locked --release --bin jon-json-benchmark
+cargo build --manifest-path "$manifest" --target-dir "$target" --locked --release --bin jjson-benchmark
 
 "$pg_bin/initdb" -D "$work_dir/data" --username=jjson_bench --auth=trust \
     --encoding=UTF8 --no-locale >/dev/null
@@ -47,7 +47,7 @@ psql=("$pg_bin/psql" -X -Atq -w -F $'\t' -h "$work_dir" -p "$port" -U jjson_benc
     -v ON_ERROR_STOP=1)
 fixture="$work_dir/fixture"
 mkdir "$fixture"
-"$target/release/jon-json-benchmark" --write-inventory "$fixture" 100000
+"$target/release/jjson-benchmark" --write-inventory "$fixture" 100000
 "${psql[@]}" -v fixture="$fixture" -f "$extension_dir/test.sql"
 if [[ "$mode" == --test ]]; then
     printf 'JJSON extension tests passed.\n'
@@ -57,7 +57,7 @@ fi
 "$pg_config" --version
 if [[ "$mode" == --updates ]]; then
     mkdir "$fixture/alternate"
-    "$target/release/jon-json-benchmark" --write-inventory "$fixture/alternate" 100000 CAD
+    "$target/release/jjson-benchmark" --write-inventory "$fixture/alternate" 100000 CAD
     printf 'format\tupdates\tmedian_ms\tmedian_wal_bytes\ttotal_wal_bytes\tbefore_bytes\tafter_updates_bytes\tafter_vacuum_full_bytes\n'
     "${psql[@]}" -v fixture="$fixture" -f "$source_dir/updates.sql"
     exit 0
@@ -65,6 +65,6 @@ fi
 
 printf 'items\tformat\ttable_bytes\tmedian_shared_hits\tmedian_shared_reads\tmedian_ms\n'
 for items in 100 10000 100000; do
-    "$target/release/jon-json-benchmark" --write-inventory "$fixture" "$items"
+    "$target/release/jjson-benchmark" --write-inventory "$fixture" "$items"
     "${psql[@]}" -v items="$items" -v fixture="$fixture" -f "$source_dir/lookup.sql"
 done

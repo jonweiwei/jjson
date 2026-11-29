@@ -1,4 +1,4 @@
-// The jon-json command packs JSON files and reads or updates individual fields.
+// The jjson command packs JSON files and reads or updates individual fields.
 package main
 
 import (
@@ -6,17 +6,17 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/jonweiwei/jon-json/jjson"
+	"github.com/jonweiwei/jjson/format"
 )
 
 func main() {
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintln(out, "Usage: jon-json [-h]")
-		fmt.Fprintln(out, "       jon-json pack <input.json> <output.jjson>")
-		fmt.Fprintln(out, "       jon-json get <input.jjson> <key>")
-		fmt.Fprintln(out, "       jon-json set <file.jjson> <key> <json-value>")
-		fmt.Fprintln(out, "       jon-json vacuum <file.jjson>")
+		fmt.Fprintln(out, "Usage: jjson [-h]")
+		fmt.Fprintln(out, "       jjson pack <input.json> <output.jjson>")
+		fmt.Fprintln(out, "       jjson get <input.jjson> <key>")
+		fmt.Fprintln(out, "       jjson set <file.jjson> <key> <json-value>")
+		fmt.Fprintln(out, "       jjson vacuum <file.jjson>")
 		fmt.Fprintln(out, "Pack JSON documents for direct field reads.")
 	}
 
@@ -53,13 +53,13 @@ func main() {
 	var err error
 	switch command {
 	case "pack":
-		err = jjson.Pack(flag.Arg(1), flag.Arg(2))
+		err = format.Pack(flag.Arg(1), flag.Arg(2))
 	case "get":
 		err = printField(flag.Arg(1), flag.Arg(2))
 	case "set":
-		err = jjson.Set(flag.Arg(1), flag.Arg(2), []byte(flag.Arg(3)))
+		err = format.Set(flag.Arg(1), flag.Arg(2), []byte(flag.Arg(3)))
 	case "vacuum":
-		err = jjson.Vacuum(flag.Arg(1))
+		err = format.Vacuum(flag.Arg(1))
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -68,7 +68,7 @@ func main() {
 }
 
 func printField(path, key string) error {
-	value, err := jjson.Get(path, key)
+	value, err := format.Get(path, key)
 	if err != nil {
 		return err
 	}

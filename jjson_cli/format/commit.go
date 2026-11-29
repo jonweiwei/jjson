@@ -1,4 +1,4 @@
-package jjson
+package format
 
 import (
 	"encoding/binary"

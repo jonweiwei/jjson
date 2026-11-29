@@ -1,4 +1,4 @@
-package jjson
+package format
 
 import (
 	"encoding/binary"
@@ -106,7 +106,7 @@ func openLockedJJSON(path string, flags int, exclusive bool) (*os.File, error) {
 // replaceFile saves the new contents before it replaces the file at path.
 // The temporary file shares the destination folder so the rename stays on the same file system.
 func replaceFile(path string, previous *os.File, write func(*os.File) error) error {
-	output, err := os.CreateTemp(filepath.Dir(path), ".jon-json-*")
+	output, err := os.CreateTemp(filepath.Dir(path), ".jjson-*")
 	if err != nil {
 		return err
 	}
