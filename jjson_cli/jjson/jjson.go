@@ -28,14 +28,14 @@ type directoryEntry struct {
 	Length    int64
 }
 
-// packJJSON writes the value blocks, directory, and footer starting at byte 0.
-func packJJSON(input []byte, out io.Writer) error {
-	directory, err := packValues(input, out)
+// packJJSON writes the value blocks, directory, and footer at dataStart.
+func packJJSON(input []byte, out io.Writer, dataStart int64) error {
+	directory, err := packValues(input, out, dataStart)
 	if err != nil {
 		return err
 	}
 
-	var directoryOffset int64
+	directoryOffset := dataStart
 	for _, value := range directory {
 		directoryOffset += value.length
 	}
@@ -61,8 +61,8 @@ func writeDirectory(out io.Writer, directory map[string]block, directoryOffset i
 
 // readDirectory reads the directory for the file version that ends at size.
 // Recovery can supply a size that ends at an earlier footer.
-func readDirectory(source io.ReaderAt, size int64) (map[string]block, error) {
-	if size < directoryOffsetSize {
+func readDirectory(source io.ReaderAt, size, dataStart int64) (map[string]block, error) {
+	if size < dataStart+directoryOffsetSize {
 		return nil, errors.New("missing JJSON footer")
 	}
 
@@ -73,7 +73,7 @@ func readDirectory(source io.ReaderAt, size int64) (map[string]block, error) {
 	if err := binary.Read(footer, binary.LittleEndian, &directoryOffset); err != nil {
 		return nil, fmt.Errorf("could not read directory offset from end of JJSON file: %w", err)
 	}
-	if directoryOffset < 0 || directoryOffset > directoryEnd {
+	if directoryOffset < dataStart || directoryOffset > directoryEnd {
 		return nil, errors.New("invalid JJSON directory offset")
 	}
 
@@ -90,7 +90,7 @@ func readDirectory(source io.ReaderAt, size int64) (map[string]block, error) {
 		if entry.KeyLength < 0 || entry.KeyLength > remaining {
 			return nil, errors.New("invalid JJSON key length")
 		}
-		if entry.Offset < 0 || entry.Offset > directoryOffset || entry.Length <= 0 || entry.Length > directoryOffset-entry.Offset {
+		if entry.Offset < dataStart || entry.Offset > directoryOffset || entry.Length <= 0 || entry.Length > directoryOffset-entry.Offset {
 			return nil, errors.New("invalid JJSON value range")
 		}
 
@@ -107,7 +107,7 @@ func readDirectory(source io.ReaderAt, size int64) (map[string]block, error) {
 
 // packValues writes the JSON bytes for each key in the outer object.
 // The returned map records each value's offset and length.
-func packValues(input []byte, out io.Writer) (map[string]block, error) {
+func packValues(input []byte, out io.Writer, offset int64) (map[string]block, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(input, &fields); err != nil {
 		return nil, err
@@ -117,7 +117,6 @@ func packValues(input []byte, out io.Writer) (map[string]block, error) {
 	}
 
 	directory := make(map[string]block, len(fields))
-	var offset int64
 	for key, value := range fields {
 		n, err := out.Write(value)
 		if err != nil {
@@ -151,33 +150,27 @@ func setValue(file *os.File, key string, value []byte) error {
 		return fmt.Errorf("invalid JSON value for key %q", key)
 	}
 
-	directory, originalSize, pending, err := readFileDirectory(file)
+	directory, state, err := readFileDirectory(file)
 	if err != nil {
 		return err
 	}
 	if _, ok := directory[key]; !ok {
 		return fmt.Errorf("key %q not found", key)
 	}
-	if pending {
-		if err := restoreSet(file, originalSize); err != nil {
+	if state.generation != 0 {
+		return setVersionedValue(file, directory, state, key, value)
+	}
+	if state.pending {
+		if err := restoreSet(file, state.size); err != nil {
 			return fmt.Errorf("could not recover interrupted set: %w", err)
 		}
 	}
 	// Save the original size so recovery can find the previous footer.
-	if err := writeSetRecoveryFile(file.Name(), originalSize); err != nil {
+	if err := writeSetRecoveryFile(file.Name(), state.size); err != nil {
 		return fmt.Errorf("could not save set recovery file: %w", err)
 	}
 
-	valueLength := int64(len(value))
-	directory[key] = block{offset: originalSize, length: valueLength}
-	out := io.NewOffsetWriter(file, originalSize)
-	_, err = out.Write(value)
-	if err == nil {
-		err = writeDirectory(out, directory, originalSize+valueLength)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
+	_, err = appendValue(file, directory, state.size, key, value)
 	if err == nil {
 		// Readers can use the new footer after this call removes the recovery file.
 		if err := removeSetRecoveryFile(file.Name()); err != nil {
@@ -187,10 +180,47 @@ func setValue(file *os.File, key string, value []byte) error {
 	}
 
 	updateErr := fmt.Errorf("could not set key %q: %w", key, err)
-	if rollbackErr := restoreSet(file, originalSize); rollbackErr != nil {
+	if rollbackErr := restoreSet(file, state.size); rollbackErr != nil {
 		return errors.Join(updateErr, fmt.Errorf("could not roll back set: %w", rollbackErr))
 	}
 	return updateErr
+}
+
+func setVersionedValue(file *os.File, directory map[string]block, state fileState, key string, value []byte) error {
+	if state.generation == ^uint64(0) {
+		return errors.New("JJSON commit number is too large")
+	}
+	if state.size < state.physicalSize {
+		if err := file.Truncate(state.size); err != nil {
+			return fmt.Errorf("could not discard incomplete JJSON update: %w", err)
+		}
+	}
+	size, err := appendValue(file, directory, state.size, key, value)
+	if err != nil {
+		return fmt.Errorf("could not save JJSON value: %w", err)
+	}
+	// The new footer is durable before the next record can point to it.
+	if err := writeCommit(file, commitRecord{generation: state.generation + 1, size: size}); err != nil {
+		return fmt.Errorf("could not write JJSON commit record: %w", err)
+	}
+	return file.Sync()
+}
+
+func appendValue(file *os.File, directory map[string]block, start int64, key string, value []byte) (int64, error) {
+	length := int64(len(value))
+	directory[key] = block{offset: start, length: length}
+	out := io.NewOffsetWriter(file, start)
+	if _, err := out.Write(value); err != nil {
+		return 0, err
+	}
+	if err := writeDirectory(out, directory, start+length); err != nil {
+		return 0, err
+	}
+	if err := file.Sync(); err != nil {
+		return 0, err
+	}
+	size, err := out.Seek(0, io.SeekCurrent)
+	return start + size, err
 }
 
 // Vacuum replaces a JJSON file with a copy of its current values.
@@ -202,12 +232,12 @@ func Vacuum(path string) error {
 	}
 	defer file.Close()
 
-	directory, size, pending, err := readFileDirectory(file)
+	directory, state, err := readFileDirectory(file)
 	if err != nil {
 		return err
 	}
-	if pending {
-		if err := restoreSet(file, size); err != nil {
+	if state.pending {
+		if err := restoreSet(file, state.size); err != nil {
 			return fmt.Errorf("could not recover interrupted set: %w", err)
 		}
 	}
@@ -216,8 +246,7 @@ func Vacuum(path string) error {
 		return err
 	}
 
-	return replaceFile(file.Name(), file, func(output *os.File) error {
-		var offset int64
+	copyValues := func(output io.Writer, offset int64) error {
 		for key, value := range directory {
 			reader := io.NewSectionReader(file, value.offset, value.length)
 			if _, err := io.CopyN(output, reader, value.length); err != nil {
@@ -226,7 +255,10 @@ func Vacuum(path string) error {
 			directory[key] = block{offset: offset, length: value.length}
 			offset += value.length
 		}
-		if err := writeDirectory(output, directory, offset); err != nil {
+		return writeDirectory(output, directory, offset)
+	}
+	return replaceFile(file.Name(), file, func(output *os.File) error {
+		if err := writeJJSONFile(output, state.generation != 0, copyValues); err != nil {
 			return err
 		}
 		return output.Chmod(info.Mode().Perm())

@@ -1,9 +1,11 @@
 use super::{
-    compare_lookups, invalid_data, median, read_jjson_field, write_jjson, Lookup, Result, TRIALS,
+    append_directory_entry, compare_lookups, find_range, invalid_data, median, read_jjson_field,
+    read_value, write_jjson, Lookup, Result, TRIALS,
 };
 use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde::Deserializer;
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
@@ -12,30 +14,77 @@ use std::path::Path;
 use std::time::Instant;
 
 pub(super) fn run(input: &Path, output: &Path, keys: &[OsString]) -> Result<()> {
-    write_jjson(output, &fs::read(input)?)?;
-    let mut pack_times = Vec::with_capacity(TRIALS);
-    for _ in 0..TRIALS {
-        let start = Instant::now();
-        write_jjson(output, &fs::read(input)?)?;
-        pack_times.push(start.elapsed().as_secs_f64() * 1_000.0);
-    }
+    let pack_ms = build_time(|| write_jjson(output, &fs::read(input)?))?;
     println!("json_file_bytes\tjjson_file_bytes\tpack_median_ms");
     println!(
-        "{}\t{}\t{:.3}",
+        "{}\t{}\t{pack_ms:.3}",
         fs::metadata(input)?.len(),
         fs::metadata(output)?.len(),
-        median(&mut pack_times),
     );
+    report_lookups(output, keys, |key| read_json_field(File::open(input)?, key))
+}
 
+pub(super) fn run_index(input: &Path, output: &Path, keys: &[OsString]) -> Result<()> {
+    let index = output.with_extension("index");
+    let index_ms = build_time(|| Ok(fs::write(&index, json_index(&fs::read(input)?)?)?))?;
+    let pack_ms = build_time(|| write_jjson(output, &fs::read(input)?))?;
+    println!(
+        "json_file_bytes\tjson_index_bytes\tjjson_file_bytes\tindex_median_ms\tpack_median_ms"
+    );
+    println!(
+        "{}\t{}\t{}\t{index_ms:.3}\t{pack_ms:.3}",
+        fs::metadata(input)?.len(),
+        fs::metadata(&index)?.len(),
+        fs::metadata(output)?.len(),
+    );
+    report_lookups(output, keys, |key| read_indexed_json(input, &index, key))
+}
+
+fn build_time(build: impl Fn() -> Result<()>) -> Result<f64> {
+    build()?;
+    let mut times = Vec::with_capacity(TRIALS);
+    for _ in 0..TRIALS {
+        let start = Instant::now();
+        build()?;
+        times.push(start.elapsed().as_secs_f64() * 1_000.0);
+    }
+    Ok(median(&mut times))
+}
+
+fn json_index(input: &[u8]) -> Result<Vec<u8>> {
+    let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(input)?;
+    let mut directory = Vec::new();
+    for (key, value) in fields {
+        let raw = value.get();
+        // RawValue borrows the original bytes, including any whitespace in the value.
+        let offset = raw.as_ptr().addr() - input.as_ptr().addr();
+        append_directory_entry(&mut directory, &key, offset as u64, raw.len() as u64);
+    }
+    Ok(directory)
+}
+
+fn read_indexed_json(input: &Path, index: &Path, key: &str) -> Result<Lookup> {
+    let directory = fs::read(index)?;
+    let mut file = File::open(input)?;
+    let (offset, length) = find_range(&directory, 0, file.metadata()?.len(), key.as_bytes())?
+        .ok_or_else(|| format!("missing indexed JSON key {key:?}"))?;
+    Ok(Lookup {
+        value: read_value(&mut file, offset, length)?,
+        bytes_read: directory.len() as u64 + length,
+    })
+}
+
+fn report_lookups(
+    output: &Path,
+    keys: &[OsString],
+    read_json: impl Fn(&str) -> Result<Lookup>,
+) -> Result<()> {
     println!("key\tjson_read_bytes\tjjson_read_bytes\tjson_median_ns\tjjson_median_ns");
     for key in keys {
         let key = key
             .to_str()
             .ok_or_else(|| invalid_data("invalid key encoding"))?;
-        let comparison = compare_lookups(
-            || read_json_field(File::open(input)?, key),
-            || read_jjson_field(output, key),
-        )?;
+        let comparison = compare_lookups(|| read_json(key), || read_jjson_field(output, key))?;
         println!(
             "{key}\t{}\t{}\t{:.0}\t{:.0}",
             comparison.json_bytes, comparison.jjson_bytes, comparison.json_ns, comparison.jjson_ns,
@@ -121,5 +170,18 @@ mod tests {
     fn reports_invalid_json_before_the_field() {
         let input = br#"{"nested":invalid,"target":true}"#;
         assert!(read_json_field(input.as_slice(), "target").is_err());
+    }
+
+    #[test]
+    fn indexes_value_bytes_in_original_json() {
+        let input = br#"{ "outer": {"k": 0}, "\u006b" : [1, 2] }"#;
+        let index = json_index(input).unwrap();
+        let (offset, length) = find_range(&index, 0, input.len() as u64, b"k")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &input[offset as usize..(offset + length) as usize],
+            b"[1, 2]"
+        );
     }
 }

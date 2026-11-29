@@ -1,0 +1,4 @@
+comment = 'Read individual fields from JJSON values'
+default_version = '0.1.0'
+module_pathname = '$libdir/jjson_lookup'
+relocatable = true

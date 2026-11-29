@@ -1,0 +1,3 @@
+CREATE FUNCTION jjson_get(bytea, text) RETURNS jsonb
+AS 'MODULE_PATHNAME', 'jjson_get'
+LANGUAGE C IMMUTABLE STRICT;

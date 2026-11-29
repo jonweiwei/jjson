@@ -2,6 +2,7 @@ package jjson
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -32,7 +33,7 @@ func TestJJSONReadAfterReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			input := []byte(`{"status":"ok","notes":"` + strings.Repeat("x", notesSize) + `"}`)
-			packErr := packJJSON(input, file)
+			packErr := packJJSON(input, file, 0)
 			closeErr := file.Close()
 			if packErr != nil {
 				t.Fatal(packErr)
@@ -51,7 +52,7 @@ func TestJJSONReadAfterReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			reader := &countingReader{ReaderAt: file}
-			directory, err := readDirectory(reader, info.Size())
+			directory, err := readDirectory(reader, info.Size(), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -79,7 +80,7 @@ func TestSetValueAppendsReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file); err != nil {
+	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file, 0); err != nil {
 		t.Fatal(err)
 	}
 	original, err := os.ReadFile(file.Name())
@@ -87,7 +88,7 @@ func TestSetValueAppendsReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalSize := int64(len(original))
-	previous, err := readDirectory(file, originalSize)
+	previous, err := readDirectory(file, originalSize, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +103,7 @@ func TestSetValueAppendsReplacement(t *testing.T) {
 	if !bytes.HasPrefix(updated, original) {
 		t.Fatal("set changed bytes in the original file")
 	}
-	directory, err := readDirectory(file, int64(len(updated)))
+	directory, err := readDirectory(file, int64(len(updated)), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,7 @@ func TestVacuumAfterInterruptedSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file); err != nil {
+	if err := packJJSON([]byte(`{"status":"active","items":[1,2]}`), file, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := setValue(file, "status", []byte(`"paused"`)); err != nil {
@@ -169,9 +170,75 @@ func TestVacuumAfterInterruptedSet(t *testing.T) {
 	}
 }
 
+func TestGetIgnoresAppendBeforeCommit(t *testing.T) {
+	folder := t.TempDir()
+	input := filepath.Join(folder, "inventory.json")
+	path := filepath.Join(folder, "inventory.jjson")
+	if err := os.WriteFile(input, []byte(`{"status":"active","items":[1,2]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pack(input, path); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory, err := readDirectory(file, info.Size(), versionedDataStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := `"` + strings.Repeat("x", 1000) + `"`
+	directory["status"] = block{offset: info.Size(), length: int64(len(value))}
+	out := io.NewOffsetWriter(file, info.Size())
+	if _, err := io.WriteString(out, value); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDirectory(out, directory, info.Size()+int64(len(value))); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	assertInventoryStatus(t, file, `"active"`)
+
+	// Simulate a write that reaches the second slot without its checksum.
+	appended, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var torn [16]byte
+	binary.LittleEndian.PutUint64(torn[:8], 2)
+	binary.LittleEndian.PutUint64(torn[8:], uint64(appended.Size()))
+	if _, err := file.WriteAt(torn[:], commitSlot(2)); err != nil {
+		t.Fatal(err)
+	}
+	assertInventoryStatus(t, file, `"active"`)
+
+	if err := Set(path, "status", []byte(`"paused"`)); err != nil {
+		t.Fatal(err)
+	}
+	assertInventoryStatus(t, file, `"paused"`)
+	updated, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Size() >= appended.Size() {
+		t.Fatal("set left the abandoned tail in the file")
+	}
+	if _, err := os.Stat(setRecoveryFilePath(path)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected recovery file: %v", err)
+	}
+}
+
 func assertInventoryStatus(t *testing.T, file *os.File, want string) {
 	t.Helper()
-	directory, _, _, err := readFileDirectory(file)
+	directory, _, err := readFileDirectory(file)
 	if err != nil {
 		t.Fatal(err)
 	}

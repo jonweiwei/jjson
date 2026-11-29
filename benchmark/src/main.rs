@@ -1,6 +1,10 @@
+mod file_updates;
 mod report;
 
-use jon_json_benchmark::{find_range, invalid_data, read_u64, FOOTER_SIZE};
+use jjson_postgres::{
+    committed_end, encode_commit, find_range, invalid_data, read_u64, COMMIT_MAGIC,
+    COMMIT_RECORD_SIZE, COMMIT_SLOTS, FOOTER_SIZE, VERSIONED_DATA_START,
+};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
@@ -37,18 +41,33 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => with_temp_dir(|folder| run_benchmark(folder, &inventory_sample()?)),
-        [flag, folder, item_count] if flag == "--write-inventory" => {
+        [flag, folder, item_count, currency @ ..]
+            if flag == "--write-inventory" && currency.len() <= 1 =>
+        {
             let count = item_count
                 .to_str()
                 .ok_or_else(|| invalid_data("invalid item count"))?;
-            write_inventory(Path::new(folder), &inventory_sample()?, count.parse()?)?;
+            let mut sample = inventory_sample()?;
+            if let [currency] = currency {
+                sample["currency"] = Value::from(currency.to_str().ok_or_else(|| invalid_data("invalid currency"))?);
+            }
+            write_inventory(Path::new(folder), &sample, count.parse()?)?;
             Ok(())
         }
         [flag, path, keys @ ..] if flag == "--report" && !keys.is_empty() => {
             with_temp_dir(|folder| report::run(Path::new(path), &folder.join("report.jjson"), keys))
         }
+        [flag, path, keys @ ..] if flag == "--report-index" && !keys.is_empty() => with_temp_dir(
+            |folder| report::run_index(Path::new(path), &folder.join("report.jjson"), keys),
+        ),
+        [flag, cli, path, key, first, second] if flag == "--file-updates" => with_temp_dir(|folder| {
+            file_updates::run(Path::new(cli), Path::new(path), &folder.join("report.jjson"), key, [first, second])
+        }),
+        [flag, path, key, value] if flag == "--rewrite-json" => {
+            file_updates::rewrite_json(Path::new(path), key, value)
+        }
         _ => Err(invalid_data(
-            "expected --report <path> <key>... or --write-inventory <folder> <item count>",
+            "expected --report or --report-index <path> <key>..., --file-updates <cli> <path> <key> <first value> <second value>, or --write-inventory <folder> <item count> [currency]",
         )
         .into()),
     }
@@ -126,20 +145,29 @@ fn write_jjson(path: &Path, input: &[u8]) -> Result<()> {
     let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(input)?;
     let mut file = BufWriter::new(File::create(path)?);
     let mut directory = Vec::new();
-    let mut offset = 0u64;
+    file.write_all(COMMIT_MAGIC)?;
+    file.seek(SeekFrom::Start(VERSIONED_DATA_START))?;
+    let mut offset = VERSIONED_DATA_START;
     for (key, value) in fields {
         let bytes = value.get().as_bytes();
         file.write_all(bytes)?;
-        directory.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        directory.extend_from_slice(&offset.to_le_bytes());
-        directory.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        directory.extend_from_slice(key.as_bytes());
+        append_directory_entry(&mut directory, &key, offset, bytes.len() as u64);
         offset += bytes.len() as u64;
     }
     file.write_all(&directory)?;
     file.write_all(&offset.to_le_bytes())?;
+    let size = offset + directory.len() as u64 + FOOTER_SIZE;
+    file.seek(SeekFrom::Start(COMMIT_SLOTS[0]))?;
+    file.write_all(&encode_commit(1, size))?;
     file.flush()?;
     Ok(())
+}
+
+fn append_directory_entry(directory: &mut Vec<u8>, key: &str, offset: u64, length: u64) {
+    directory.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    directory.extend_from_slice(&offset.to_le_bytes());
+    directory.extend_from_slice(&length.to_le_bytes());
+    directory.extend_from_slice(key.as_bytes());
 }
 
 fn read_json_currency(path: &Path) -> Result<Lookup> {
@@ -153,13 +181,35 @@ fn read_json_currency(path: &Path) -> Result<Lookup> {
 
 fn read_jjson_field(path: &Path, key: &str) -> Result<Lookup> {
     let mut file = File::open(path)?;
-    let footer_offset = file
-        .metadata()?
-        .len()
+    let physical_size = file.metadata()?.len();
+    let mut magic = [0; COMMIT_MAGIC.len()];
+    file.read_exact(&mut magic)?;
+    let mut header_bytes = magic.len() as u64;
+    let (size, data_start) = if &magic == COMMIT_MAGIC {
+        if physical_size < VERSIONED_DATA_START + FOOTER_SIZE {
+            return Err(invalid_data("incomplete JJSON header").into());
+        }
+        let mut records = [[0; COMMIT_RECORD_SIZE]; 2];
+        for (record, offset) in records.iter_mut().zip(COMMIT_SLOTS) {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(record)?;
+        }
+        header_bytes += (records.len() * COMMIT_RECORD_SIZE) as u64;
+        (
+            committed_end(&records, physical_size)?,
+            VERSIONED_DATA_START,
+        )
+    } else {
+        (physical_size, 0)
+    };
+    let footer_offset = size
         .checked_sub(FOOTER_SIZE)
         .ok_or_else(|| invalid_data("missing JJSON footer"))?;
     file.seek(SeekFrom::Start(footer_offset))?;
     let directory_offset = read_u64(&mut file)?;
+    if directory_offset < data_start {
+        return Err(invalid_data("invalid JJSON directory offset").into());
+    }
     let directory_size = footer_offset
         .checked_sub(directory_offset)
         .ok_or_else(|| invalid_data("invalid JJSON directory offset"))?;
@@ -167,15 +217,19 @@ fn read_jjson_field(path: &Path, key: &str) -> Result<Lookup> {
     file.seek(SeekFrom::Start(directory_offset))?;
     let mut directory = vec![0; usize::try_from(directory_size)?];
     file.read_exact(&mut directory)?;
-    let (offset, length) = find_range(&directory, directory_offset, key.as_bytes())?
+    let (offset, length) = find_range(&directory, data_start, directory_offset, key.as_bytes())?
         .ok_or_else(|| format!("missing JJSON key {key:?}"))?;
+    Ok(Lookup {
+        value: read_value(&mut file, offset, length)?,
+        bytes_read: header_bytes + FOOTER_SIZE + directory_size + length,
+    })
+}
+
+fn read_value(file: &mut File, offset: u64, length: u64) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
     let mut value = vec![0; usize::try_from(length)?];
     file.read_exact(&mut value)?;
-    Ok(Lookup {
-        value,
-        bytes_read: FOOTER_SIZE + directory_size + length,
-    })
+    Ok(value)
 }
 
 fn compare_lookups(
@@ -242,11 +296,11 @@ mod tests {
             "currency",
         );
         assert_eq!(
-            find_range(directory.as_bytes(), 7, b"currency").unwrap(),
+            find_range(directory.as_bytes(), 0, 7, b"currency").unwrap(),
             Some((2, 5))
         );
         assert_eq!(
-            find_range(directory.as_bytes(), 7, b"missing").unwrap(),
+            find_range(directory.as_bytes(), 0, 7, b"missing").unwrap(),
             None
         );
     }

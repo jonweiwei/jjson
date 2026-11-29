@@ -4,12 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-[lib]
-crate-type = ["rlib", "staticlib"]
-
-[features]
-postgres = []
-
 [dependencies]
+jjson-postgres = { path = "../jjson_postgres" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

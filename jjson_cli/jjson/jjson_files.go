@@ -33,7 +33,9 @@ func Pack(inputPath, outputPath string) error {
 		}
 	}
 	return replaceFile(outputPath, existing, func(output *os.File) error {
-		if err := packJJSON(input, output); err != nil {
+		if err := writeJJSONFile(output, true, func(out io.Writer, dataStart int64) error {
+			return packJJSON(input, out, dataStart)
+		}); err != nil {
 			return fmt.Errorf("could not pack %q: %w", inputPath, err)
 		}
 		return nil
@@ -49,7 +51,7 @@ func Get(path, key string) ([]byte, error) {
 	}
 	defer file.Close()
 
-	directory, _, _, err := readFileDirectory(file)
+	directory, _, err := readFileDirectory(file)
 	if err != nil {
 		return nil, err
 	}
@@ -161,15 +163,11 @@ func writeSetRecoveryFile(path string, size int64) error {
 
 // committedSize returns the size at the last complete footer.
 // A writer uses the pending result to decide whether to restore that size.
-func committedSize(file *os.File) (size int64, pending bool, err error) {
-	info, err := file.Stat()
-	if err != nil {
-		return 0, false, err
-	}
+func committedSize(file *os.File, physicalSize int64) (size int64, pending bool, err error) {
 	path := setRecoveryFilePath(file.Name())
 	recoveryFile, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return info.Size(), false, nil
+		return physicalSize, false, nil
 	}
 	if err != nil {
 		return 0, false, err
@@ -185,19 +183,40 @@ func committedSize(file *os.File) (size int64, pending bool, err error) {
 		return 0, false, fmt.Errorf("invalid set recovery file %q", path)
 	}
 	size = int64(binary.LittleEndian.Uint64(data[len(setRecoveryFilePrefix):]))
-	if size < directoryOffsetSize || size > info.Size() {
+	if size < directoryOffsetSize || size > physicalSize {
 		return 0, false, fmt.Errorf("invalid original file size in %q", path)
 	}
 	return size, true, nil
 }
 
-func readFileDirectory(file *os.File) (map[string]block, int64, bool, error) {
-	size, pending, err := committedSize(file)
+type fileState struct {
+	commitRecord
+	physicalSize int64
+	pending      bool
+}
+
+func readFileDirectory(file *os.File) (map[string]block, fileState, error) {
+	info, err := file.Stat()
 	if err != nil {
-		return nil, 0, false, err
+		return nil, fileState{}, err
 	}
-	directory, err := readDirectory(file, size)
-	return directory, size, pending, err
+	state := fileState{physicalSize: info.Size()}
+	versioned, err := isVersioned(file, state.physicalSize)
+	if err != nil {
+		return nil, state, err
+	}
+	var dataStart int64
+	if versioned {
+		dataStart = versionedDataStart
+		state.commitRecord, err = readCommit(file, state.physicalSize)
+	} else {
+		state.size, state.pending, err = committedSize(file, state.physicalSize)
+	}
+	if err != nil {
+		return nil, state, err
+	}
+	directory, err := readDirectory(file, state.size, dataStart)
+	return directory, state, err
 }
 
 func removeSetRecoveryFile(path string) error {
@@ -221,11 +240,19 @@ func restoreSet(file *os.File, size int64) error {
 
 // recoverPackDestination rolls back a pending update before Pack replaces the file.
 func recoverPackDestination(file *os.File) error {
-	size, pending, err := committedSize(file)
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	versioned, err := isVersioned(file, info.Size())
+	if err != nil || versioned {
+		return err
+	}
+	size, pending, err := committedSize(file, info.Size())
 	if err != nil || !pending {
 		return err
 	}
-	if _, err := readDirectory(file, size); err != nil {
+	if _, err := readDirectory(file, size, 0); err != nil {
 		return err
 	}
 	writable, err := os.OpenFile(file.Name(), os.O_RDWR, 0)

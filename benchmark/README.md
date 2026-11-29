@@ -1,100 +1,157 @@
-# Lookup benchmark
+# Benchmarks
 
-The Rust benchmark repeats the 4 items in `inventory.json` with unique numeric
-IDs. It writes JSON and JJSON files with 100, 10,000, and 100,000 items in a
-temporary folder. Each lookup reads the `currency` field.
+Run these commands from the repository root.
 
-Run this command from the repository root.
+## Inventory files
+
+The Rust benchmark uses `inventory.json` to make files with 100, 10,000, and
+100,000 items. Each lookup reads `currency`. The JSON reader parses the whole
+file. The JJSON reader fetches the footer, directory, and value.
 
 ```sh
 cargo run --release --locked --manifest-path benchmark/Cargo.toml
 ```
 
-The benchmark reports file size, bytes read, and median lookup time. It runs
-20 trials per file size and format, with at least 100 ms per trial. The regular
-JSON lookup uses `serde_json` to parse the full document. The JJSON lookup reads
-the footer, directory, and requested value.
+It reports file size, bytes read, and median lookup time. Each case runs 20
+trials of at least 100 ms.
 
-## Standalone report lookup
+## Super Bowl LVIII report
 
-The Rust JSON reader uses an 8 KiB buffer and stops after it finds the field.
-The byte count includes any bytes the buffer reads ahead. The JJSON reader
-gets the footer, directory, and requested value. The benchmark checks that
-both readers return the same value.
-
-Each run uses a warm file cache and 20 trials per lookup and pack operation.
-The reported ranges show the medians from 2 runs with Rust 1.92.0 on macOS arm64.
-The pack time includes the JSON read, conversion, and write to the OS cache.
-
-### Super Bowl LVIII report lookup
-
-This report uses 207 nflverse play-by-play records from Super Bowl LVIII
-(`2023_22_SF_KC`). It keeps the source columns and saves blank cells as
-`null`. The `game` field comes first. The final `score` comes after the
-play list.
-[nflverse play-by-play data](https://github.com/nflverse/nflverse-data/releases/tag/pbp) ·
-[Data license](https://creativecommons.org/licenses/by/4.0/)
-
-Run this from the repository root.
+The report uses 207 play-by-play records from Super Bowl LVIII. It puts `game`
+first and `score` after the play list. The records come from
+[nflverse](https://github.com/nflverse/nflverse-data/releases/tag/pbp) under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ```sh
 report=$(mktemp)
 gzip -dc benchmark/reports/super-bowl-lviii.json.gz > "$report"
 cargo run --release --locked --manifest-path benchmark/Cargo.toml -- \
   --report "$report" game score
+cargo run --release --locked --manifest-path benchmark/Cargo.toml -- \
+  --report-index "$report" game score
 rm "$report"
 ```
 
+The Rust JSON reader reads chunks from the start of the file. It stops after
+it gets the requested value. The byte count includes any bytes it reads ahead
+in its 8 KiB buffer. The benchmark checks that both formats return the same
+value.
+
+These are the medians from 20 trials per case with a warm file cache.
+The tests ran on macOS arm64 with Rust 1.92.0.
+
 | Field | JSON bytes read | JJSON bytes read | JSON median (µs) | JJSON median (µs) |
 | --- | ---: | ---: | ---: | ---: |
-| `game` | 8,192 | 180 | 9.4–9.5 | 12.6–12.9 |
-| `score` | 2,102,023 | 111 | 5,339–8,429 | 13.2–20.1 |
+| `game` | 8,192 | 228 | 10.8 | 14.6 |
+| `score` | 2,102,023 | 159 | 5,319 | 14.3 |
 
-The Rust pack operation took 1.65–1.87 ms and added 66 bytes to the file.
+Packing took 1.85 ms and added 12,354 bytes. That time includes reading the
+JSON and writing the JJSON to the OS cache.
+
+### JSON with a separate index
+
+The benchmark builds a temporary `report.index` so ordinary JSON can jump
+straight to a field too. The index stores each value's start and length in
+bytes. Each lookup opens the index and the JSON file. JJSON stores the index
+and values together.
+
+| Field | Indexed JSON bytes read | JJSON bytes read | Indexed JSON median (µs) | JJSON median (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| `game` | 172 | 228 | 21.4 | 14.0 |
+| `score` | 103 | 159 | 21.3 | 13.8 |
+
+The separate index took 1.15 ms to build and added 86 bytes. Packing
+JJSON took 1.30 ms in the same run. Both times include reading the original file.
+
+## File updates
+
+The benchmark changes `score` 20 times in each format on copies of the Super
+Bowl report. The replacement scores have the same byte length.
+
+The Rust JSON updater parses the file to find `score`. It saves and syncs a
+full replacement file, then renames it over the original. The Go CLI appends
+the JJSON value and directory. Both times include starting the command and
+syncing the file changes.
+
+```sh
+work_dir=$(mktemp -d)
+(cd jjson_cli && go build -o "$work_dir/jon-json" .)
+gzip -dc benchmark/reports/super-bowl-lviii.json.gz > "$work_dir/report.json"
+cargo run --release --locked --manifest-path benchmark/Cargo.toml -- \
+  --file-updates "$work_dir/jon-json" "$work_dir/report.json" score \
+  '{"KC":26,"SF":22}' '{"KC":25,"SF":22}'
+rm -rf -- "$work_dir"
+```
+
+The time ranges show the medians from 2 runs.
+
+| Operation | Median time | Bytes written per update | Total bytes written | File growth after 20 updates |
+| --- | ---: | ---: | ---: | ---: |
+| JSON file rewrite | 14.8–16.1 ms | 2,102,023 | 42,040,460 | 0 bytes |
+| JJSON `set` | 10.7–11.3 ms | 131 | 2,620 | 2,220 bytes |
+
+Each JJSON update appended 111 bytes and wrote a 20-byte commit record in
+the header. The header reserves 12 KiB per file. The earlier layout used a
+separate recovery file and took 21.4 ms in a separate run of the same test.
+`vacuum` took 14.2–16.2 ms and returned the file to 2,114,377 bytes.
 
 ## PostgreSQL lookup
 
-This benchmark reads `currency` from the same inventory in 3 tables.
+The benchmark stores the same inventory in 3 tables and reads `currency` from each one.
 
-- JJSON uses `jjson_get(payload, 'currency')`. Rust reads the JJSON directory.
-  A small C wrapper gets the footer, directory, and value by byte range.
+- JJSON stores the document in a `bytea` column and uses `jjson_get`.
 - JSONB stores the whole document in one row and uses `payload -> 'currency'`.
-- Indexed rows store each top-level field as a JSONB value in its own row.
-  The query looks up `currency` by the `(document_id, key)` primary key.
+- Indexed rows store one JSONB value per field and use `(document_id, key)`
+  as the primary key.
 
-Run this command from the repository root with Rust, a C compiler, and
-PostgreSQL 18 with server headers installed.
+You need Rust, a C compiler, and PostgreSQL 18 with server headers.
 
 ```sh
 bash benchmark/postgres/run.sh
 ```
 
-If `pg_config` is outside your `PATH`, set `PG_CONFIG` to its full path.
-The script starts a temporary PostgreSQL server and removes it after the test.
+The script starts a temporary server. If `pg_config` is outside your `PATH`,
+set `PG_CONFIG` to its full path.
 
-The JJSON column uses `STORAGE EXTERNAL` so PostgreSQL can read byte ranges
-from the uncompressed value. Both JSONB columns use the default storage settings.
-[PostgreSQL storage](https://www.postgresql.org/docs/18/storage-toast.html)
+JJSON uses `STORAGE EXTERNAL` to keep the value uncompressed for byte-range
+reads. JSONB uses its default storage settings. The script favors index scans
+and checks that all 3 queries use their primary-key indexes.
 
-Each case stores 1 inventory document. The script sets `enable_seqscan = off`
-and checks that each query uses its primary-key index. It does 20 timed
-lookups per case after an initial lookup. A shared hit means PostgreSQL found
-the block in its cache. Table size includes each table's indexes and storage
-for large values. [PostgreSQL query planning](https://www.postgresql.org/docs/18/runtime-config-query.html) ·
-[PostgreSQL EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html)
-
-These results come from 2 runs on an Apple M4 with PostgreSQL 18.1. The time
-range shows the median from each run. The median number of blocks read from
-outside the cache was 0 in every case.
+These are the medians from 20 lookups per case on an Apple M4 with PostgreSQL
+18.1. The data was in PostgreSQL's cache. Table size includes indexes and
+storage for large values.
 
 | Items | Format | Table bytes | Median cached block accesses | Median time (µs) |
 | ---: | --- | ---: | ---: | ---: |
-| 100 | Indexed rows | 32,768 | 2 | 2–2.5 |
-| 100 | JJSON | 81,920 | 8 | 4–5 |
-| 100 | JSONB | 32,768 | 2 | 3 |
-| 10,000 | Indexed rows | 114,688 | 2 | 2 |
-| 10,000 | JJSON | 999,424 | 11 | 5–6.5 |
-| 10,000 | JSONB | 114,688 | 9 | 57.5–78 |
-| 100,000 | Indexed rows | 524,288 | 2 | 13–15.5 |
-| 100,000 | JJSON | 9,428,992 | 12 | 24.5–25.5 |
-| 100,000 | JSONB | 524,288 | 59 | 1,303–1,603.5 |
+| 100 | Indexed rows | 32,768 | 2 | 1 |
+| 100 | JJSON | 90,112 | 14 | 6 |
+| 100 | JSONB | 32,768 | 2 | 2 |
+| 10,000 | Indexed rows | 114,688 | 2 | 1 |
+| 10,000 | JJSON | 1,015,808 | 20 | 6 |
+| 10,000 | JSONB | 114,688 | 9 | 44 |
+| 100,000 | Indexed rows | 524,288 | 2 | 1 |
+| 100,000 | JJSON | 9,437,184 | 20 | 6 |
+| 100,000 | JSONB | 524,288 | 59 | 388 |
+
+## PostgreSQL updates
+
+The benchmark switches `currency` between `USD` and `CAD` 20 times per format
+in a 100,000-item inventory. It prepares both packed JJSON values before timing.
+JSONB uses `jsonb_set`. The indexed table updates only the `currency` row.
+
+```sh
+bash benchmark/postgres/run.sh --updates
+```
+
+PostgreSQL commits each update after the timed statement. Write bytes come
+from PostgreSQL's recovery log (WAL). The script turns off background vacuum
+in the temporary server so it can measure growth before cleanup.
+
+These results come from one run on PostgreSQL 18.1. Table sizes include
+indexes and storage for large values.
+
+| Format | Median update (ms) | Median WAL bytes | Total WAL bytes | Before (bytes) | After 20 updates (bytes) | After `VACUUM FULL` (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| JJSON | 34.6200 | 9,873,050 | 197,501,142 | 9,437,184 | 196,755,456 | 9,412,608 |
+| JSONB | 46.2625 | 483,152 | 9,668,323 | 524,288 | 9,723,904 | 499,712 |
+| Indexed rows | 0.0145 | 71 | 1,420 | 524,288 | 524,288 | 499,712 |
