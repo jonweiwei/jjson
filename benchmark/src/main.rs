@@ -1,10 +1,7 @@
 mod file_updates;
 mod report;
 
-use jjson_postgres::{
-    committed_end, encode_commit, find_range, invalid_data, read_u64, COMMIT_MAGIC,
-    COMMIT_RECORD_SIZE, COMMIT_SLOTS, FOOTER_SIZE, VERSIONED_DATA_START,
-};
+use jjson_postgres::{find_range, invalid_data, read_u64, FOOTER_SIZE};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
@@ -13,6 +10,7 @@ use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -61,13 +59,33 @@ fn main() -> Result<()> {
             |folder| report::run_index(Path::new(path), &folder.join("report.jjson"), keys),
         ),
         [flag, cli, path, key, first, second] if flag == "--file-updates" => with_temp_dir(|folder| {
-            file_updates::run(Path::new(cli), Path::new(path), &folder.join("report.jjson"), key, [first, second])
+            file_updates::run(
+                Path::new(cli),
+                Path::new(path),
+                &folder.join("report.jjson"),
+                key,
+                &[first, second],
+            )
+        }),
+        [flag, cli, path, key, value] if flag == "--file-inserts" => with_temp_dir(|folder| {
+            file_updates::run(
+                Path::new(cli),
+                Path::new(path),
+                &folder.join("report.jjson"),
+                key,
+                &[value],
+            )
         }),
         [flag, path, key, value] if flag == "--rewrite-json" => {
             file_updates::rewrite_json(Path::new(path), key, value)
         }
         _ => Err(invalid_data(
-            "expected --report or --report-index <path> <key>..., --file-updates <cli> <path> <key> <first value> <second value>, or --write-inventory <folder> <item count> [currency]",
+            concat!(
+                "expected --report or --report-index <path> <key>..., ",
+                "--file-updates <cli> <path> <key> <first value> <second value>, ",
+                "--file-inserts <cli> <path> <key> <value>, or ",
+                "--write-inventory <folder> <item count> [currency]",
+            ),
         )
         .into()),
     }
@@ -78,8 +96,11 @@ fn inventory_sample() -> Result<Value> {
 }
 
 fn with_temp_dir(run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    static NEXT_FOLDER: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let folder = std::env::temp_dir().join(format!("jjson-bench-{}-{now}", std::process::id()));
+    let sequence = NEXT_FOLDER.fetch_add(1, Ordering::Relaxed);
+    let folder = std::env::temp_dir()
+        .join(format!("jjson-bench-{}-{now}-{sequence}", std::process::id()));
     fs::create_dir(&folder)?;
 
     let result = run(&folder);
@@ -145,9 +166,7 @@ fn write_jjson(path: &Path, input: &[u8]) -> Result<()> {
     let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(input)?;
     let mut file = BufWriter::new(File::create(path)?);
     let mut directory = Vec::new();
-    file.write_all(COMMIT_MAGIC)?;
-    file.seek(SeekFrom::Start(VERSIONED_DATA_START))?;
-    let mut offset = VERSIONED_DATA_START;
+    let mut offset = 0;
     for (key, value) in fields {
         let bytes = value.get().as_bytes();
         file.write_all(bytes)?;
@@ -156,9 +175,6 @@ fn write_jjson(path: &Path, input: &[u8]) -> Result<()> {
     }
     file.write_all(&directory)?;
     file.write_all(&offset.to_le_bytes())?;
-    let size = offset + directory.len() as u64 + FOOTER_SIZE;
-    file.seek(SeekFrom::Start(COMMIT_SLOTS[0]))?;
-    file.write_all(&encode_commit(1, size))?;
     file.flush()?;
     Ok(())
 }
@@ -181,35 +197,12 @@ fn read_json_currency(path: &Path) -> Result<Lookup> {
 
 fn read_jjson_field(path: &Path, key: &str) -> Result<Lookup> {
     let mut file = File::open(path)?;
-    let physical_size = file.metadata()?.len();
-    let mut magic = [0; COMMIT_MAGIC.len()];
-    file.read_exact(&mut magic)?;
-    let mut header_bytes = magic.len() as u64;
-    let (size, data_start) = if &magic == COMMIT_MAGIC {
-        if physical_size < VERSIONED_DATA_START + FOOTER_SIZE {
-            return Err(invalid_data("incomplete JJSON header").into());
-        }
-        let mut records = [[0; COMMIT_RECORD_SIZE]; 2];
-        for (record, offset) in records.iter_mut().zip(COMMIT_SLOTS) {
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(record)?;
-        }
-        header_bytes += (records.len() * COMMIT_RECORD_SIZE) as u64;
-        (
-            committed_end(&records, physical_size)?,
-            VERSIONED_DATA_START,
-        )
-    } else {
-        (physical_size, 0)
-    };
+    let size = file.metadata()?.len();
     let footer_offset = size
         .checked_sub(FOOTER_SIZE)
         .ok_or_else(|| invalid_data("missing JJSON footer"))?;
     file.seek(SeekFrom::Start(footer_offset))?;
     let directory_offset = read_u64(&mut file)?;
-    if directory_offset < data_start {
-        return Err(invalid_data("invalid JJSON directory offset").into());
-    }
     let directory_size = footer_offset
         .checked_sub(directory_offset)
         .ok_or_else(|| invalid_data("invalid JJSON directory offset"))?;
@@ -217,11 +210,11 @@ fn read_jjson_field(path: &Path, key: &str) -> Result<Lookup> {
     file.seek(SeekFrom::Start(directory_offset))?;
     let mut directory = vec![0; usize::try_from(directory_size)?];
     file.read_exact(&mut directory)?;
-    let (offset, length) = find_range(&directory, data_start, directory_offset, key.as_bytes())?
+    let (offset, length) = find_range(&directory, directory_offset, key.as_bytes())?
         .ok_or_else(|| format!("missing JJSON key {key:?}"))?;
     Ok(Lookup {
         value: read_value(&mut file, offset, length)?,
-        bytes_read: header_bytes + FOOTER_SIZE + directory_size + length,
+        bytes_read: FOOTER_SIZE + directory_size + length,
     })
 }
 
@@ -296,12 +289,9 @@ mod tests {
             "currency",
         );
         assert_eq!(
-            find_range(directory.as_bytes(), 0, 7, b"currency").unwrap(),
+            find_range(directory.as_bytes(), 7, b"currency").unwrap(),
             Some((2, 5))
         );
-        assert_eq!(
-            find_range(directory.as_bytes(), 0, 7, b"missing").unwrap(),
-            None
-        );
+        assert_eq!(find_range(directory.as_bytes(), 7, b"missing").unwrap(), None);
     }
 }

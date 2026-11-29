@@ -66,7 +66,7 @@ fn json_index(input: &[u8]) -> Result<Vec<u8>> {
 fn read_indexed_json(input: &Path, index: &Path, key: &str) -> Result<Lookup> {
     let directory = fs::read(index)?;
     let mut file = File::open(input)?;
-    let (offset, length) = find_range(&directory, 0, file.metadata()?.len(), key.as_bytes())?
+    let (offset, length) = find_range(&directory, file.metadata()?.len(), key.as_bytes())?
         .ok_or_else(|| format!("missing indexed JSON key {key:?}"))?;
     Ok(Lookup {
         value: read_value(&mut file, offset, length)?,
@@ -176,7 +176,7 @@ mod tests {
     fn indexes_value_bytes_in_original_json() {
         let input = br#"{ "outer": {"k": 0}, "\u006b" : [1, 2] }"#;
         let index = json_index(input).unwrap();
-        let (offset, length) = find_range(&index, 0, input.len() as u64, b"k")
+        let (offset, length) = find_range(&index, input.len() as u64, b"k")
             .unwrap()
             .unwrap();
         assert_eq!(

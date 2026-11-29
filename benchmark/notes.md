@@ -42,10 +42,10 @@ The tests ran on macOS arm64 with Rust 1.92.0.
 
 | Field | JSON bytes read | JJSON bytes read | JSON median (µs) | JJSON median (µs) |
 | --- | ---: | ---: | ---: | ---: |
-| `game` | 8,192 | 228 | 10.8 | 14.6 |
-| `score` | 2,102,023 | 159 | 5,319 | 14.3 |
+| `game` | 8,192 | 180 | 9.69 | 12.43 |
+| `score` | 2,102,023 | 111 | 5,199 | 12.03 |
 
-Packing took 1.85 ms and added 12,354 bytes. That time includes reading the
+Packing took 3.15 ms and added 66 bytes. That time includes reading the
 JSON and writing the JJSON to the OS cache.
 
 ### JSON with a separate index
@@ -57,11 +57,11 @@ and values together.
 
 | Field | Indexed JSON bytes read | JJSON bytes read | Indexed JSON median (µs) | JJSON median (µs) |
 | --- | ---: | ---: | ---: | ---: |
-| `game` | 172 | 228 | 21.4 | 14.0 |
-| `score` | 103 | 159 | 21.3 | 13.8 |
+| `game` | 172 | 180 | 21.18 | 12.67 |
+| `score` | 103 | 111 | 20.95 | 12.64 |
 
-The separate index took 1.15 ms to build and added 86 bytes. Packing
-JJSON took 1.30 ms in the same run. Both times include reading the original file.
+The separate index took 1.19 ms to build and added 86 bytes. Packing
+JJSON took 1.56 ms in the same run. Both times include reading the original file.
 
 ## File updates
 
@@ -87,13 +87,37 @@ The time ranges show the medians from 2 runs.
 
 | Operation | Median time | Bytes written per update | Total bytes written | File growth after 20 updates |
 | --- | ---: | ---: | ---: | ---: |
-| JSON file rewrite | 14.8–16.1 ms | 2,102,023 | 42,040,460 | 0 bytes |
-| JJSON `set` | 10.7–11.3 ms | 131 | 2,620 | 2,220 bytes |
+| JSON file rewrite | 18.0–18.3 ms | 2,102,023 | 42,040,460 | 0 bytes |
+| JJSON `set` | 22.1–22.3 ms | 127 | 2,540 | 2,220 bytes |
 
-Each JJSON update appended 111 bytes and wrote a 20-byte commit record in
-the header. The header reserves 12 KiB per file. The earlier layout used a
-separate recovery file and took 21.4 ms in a separate run of the same test.
-`vacuum` took 14.2–16.2 ms and returned the file to 2,114,377 bytes.
+Each JJSON update appended 111 bytes and wrote a 16-byte `.pending` file.
+`vacuum` took 15.7 to 17.0 ms and returned the file to 2,102,089 bytes.
+
+## File inserts
+
+The benchmark adds `"reviewed": true` to a fresh copy of the Super Bowl report
+on each trial. It syncs both starting files before timing. Both times include
+command startup and disk syncs. The JSON updater saves a full replacement file
+and renames it into place.
+
+```sh
+work_dir=$(mktemp -d)
+(cd jjson_cli && go build -o "$work_dir/jjson" .)
+gzip -dc benchmark/reports/super-bowl-lviii.json.gz > "$work_dir/report.json"
+cargo run --release --locked --manifest-path benchmark/Cargo.toml -- \
+  --file-inserts "$work_dir/jjson" "$work_dir/report.json" reviewed true
+rm -rf -- "$work_dir"
+```
+
+The ranges show the medians from 2 runs of 20 trials each.
+
+| Operation | Median insert | Bytes written per insert | File growth per insert |
+| --- | ---: | ---: | ---: |
+| JSON file rewrite | 15.1 to 16.3 ms | 2,102,039 | 16 bytes |
+| JJSON `set` | 20.1 to 21.6 ms | 146 | 130 bytes |
+
+Each JJSON insert appended 130 bytes and wrote a 16-byte `.pending` file.
+After `vacuum`, the packed report was 36 bytes larger than before the insert.
 
 ## PostgreSQL lookup
 
@@ -124,34 +148,53 @@ storage for large values.
 | Items | Format | Table bytes | Median cached block accesses | Median time (µs) |
 | ---: | --- | ---: | ---: | ---: |
 | 100 | Indexed rows | 32,768 | 2 | 1 |
-| 100 | JJSON | 90,112 | 14 | 6 |
+| 100 | JJSON | 81,920 | 8 | 4 |
 | 100 | JSONB | 32,768 | 2 | 2 |
 | 10,000 | Indexed rows | 114,688 | 2 | 1 |
-| 10,000 | JJSON | 1,015,808 | 20 | 6 |
-| 10,000 | JSONB | 114,688 | 9 | 44 |
-| 100,000 | Indexed rows | 524,288 | 2 | 1 |
-| 100,000 | JJSON | 9,437,184 | 20 | 6 |
-| 100,000 | JSONB | 524,288 | 59 | 388 |
+| 10,000 | JJSON | 999,424 | 11 | 4 |
+| 10,000 | JSONB | 114,688 | 9 | 47 |
+| 100,000 | Indexed rows | 524,288 | 2 | 2 |
+| 100,000 | JJSON | 9,428,992 | 12 | 4 |
+| 100,000 | JSONB | 524,288 | 59 | 402 |
 
 ## PostgreSQL updates
 
 The benchmark switches `currency` between `USD` and `CAD` 20 times per format
 in a 100,000-item inventory. It prepares both packed JJSON values before timing.
-JSONB uses `jsonb_set`. The indexed table updates only the `currency` row.
+A SQL `UPDATE` replaces the whole JJSON `bytea` value. JSONB uses `jsonb_set`.
+The indexed table updates only the `currency` row.
 
 ```sh
 bash benchmark/postgres/run.sh --updates
 ```
 
-PostgreSQL commits each update after the timed statement. Write bytes come
-from PostgreSQL's recovery log (WAL). The script turns off background vacuum
-in the temporary server so it can measure growth before cleanup.
+Both write tests use `EXPLAIN (ANALYZE, WAL)` to count the bytes each statement
+adds to PostgreSQL's recovery log. They commit each change after timing and
+use `jjson_get` to check the results. The script turns off background vacuum
+in the temporary server to measure table growth before cleanup.
 
 These results come from one run on PostgreSQL 18.1. Table sizes include
 indexes and storage for large values.
 
 | Format | Median update (ms) | Median WAL bytes | Total WAL bytes | Before (bytes) | After 20 updates (bytes) | After `VACUUM FULL` (bytes) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| JJSON | 34.6200 | 9,873,050 | 197,501,142 | 9,437,184 | 196,755,456 | 9,412,608 |
-| JSONB | 46.2625 | 483,152 | 9,668,323 | 524,288 | 9,723,904 | 499,712 |
-| Indexed rows | 0.0145 | 71 | 1,420 | 524,288 | 524,288 | 499,712 |
+| JJSON | 43.2250 | 9,859,540 | 197,231,622 | 9,428,992 | 196,485,120 | 9,404,416 |
+| JSONB | 50.4165 | 483,152 | 9,668,323 | 524,288 | 9,723,904 | 499,712 |
+| Indexed rows | 0.0170 | 71 | 1,420 | 524,288 | 524,288 | 499,712 |
+
+## PostgreSQL inserts
+
+The test adds `"reviewed": true` to 20 copies of the 100,000-item inventory.
+It uses the CLI to prepare the compact JJSON replacement before timing.
+PostgreSQL replaces the whole JJSON value, uses `jsonb_set` for JSONB, and
+inserts a single row for indexed fields.
+
+```sh
+bash benchmark/postgres/run.sh --inserts
+```
+
+| Format | Median insert (ms) | Median WAL bytes |
+| --- | ---: | ---: |
+| JJSON | 35.6300 | 9,859,686 |
+| JSONB | 46.8260 | 483,172 |
+| Indexed rows | 0.0125 | 149 |

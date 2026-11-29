@@ -3,8 +3,8 @@ set -euo pipefail
 
 mode=${1:-}
 case "$mode" in
-    ''|--test|--updates) ;;
-    *) printf 'Usage: bash benchmark/postgres/run.sh [--test|--updates]\n' >&2; exit 2 ;;
+    ''|--test|--updates|--inserts) ;;
+    *) printf 'Usage: bash benchmark/postgres/run.sh [--test|--updates|--inserts]\n' >&2; exit 2 ;;
 esac
 
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -34,7 +34,7 @@ cargo build --manifest-path "$manifest" --target-dir "$target" --locked --releas
     --encoding=UTF8 --no-locale >/dev/null
 printf "\nextension_control_path = '%s'\ndynamic_library_path = '%s'\n" \
     "$extension_share:"'$system' "$extension_library:"'$libdir' >>"$work_dir/data/postgresql.conf"
-if [[ "$mode" == --updates ]]; then
+if [[ "$mode" == --updates || "$mode" == --inserts ]]; then
     printf 'autovacuum = off\n' >>"$work_dir/data/postgresql.conf"
 fi
 if ! "$pg_bin/pg_ctl" -D "$work_dir/data" -l "$work_dir/server.log" -w \
@@ -55,6 +55,16 @@ if [[ "$mode" == --test ]]; then
 fi
 
 "$pg_config" --version
+if [[ "$mode" == --inserts ]]; then
+    # Prepare the replacement with the CLI before timing the SQL statements.
+    (cd "$source_dir/../../jjson_cli" && go build -o "$work_dir/jjson" .)
+    cp "$fixture/inventory.jjson" "$fixture/with-field.jjson"
+    "$work_dir/jjson" set "$fixture/with-field.jjson" reviewed true
+    printf 'format\tinserts\tmedian_ms\tmedian_wal_bytes\n'
+    "${psql[@]}" -v fixture="$fixture" -f "$source_dir/inserts.sql"
+    exit 0
+fi
+
 if [[ "$mode" == --updates ]]; then
     mkdir "$fixture/alternate"
     "$target/release/jjson-benchmark" --write-inventory "$fixture/alternate" 100000 CAD
